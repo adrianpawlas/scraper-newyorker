@@ -1,22 +1,18 @@
-import asyncio
-import json
 import logging
 import os
 import sys
 import time
 
-from config import LOG_DIR, SOURCE
+from config import LOG_DIR
 from embeddings import (
     build_info_text,
-    download_image,
-    embed_image,
-    embed_text,
+    get_image_embedding,
+    get_text_embedding,
 )
 from parser import scrape_all_products
 from supabase_client import (
     fetch_existing_products,
     handle_stale_products,
-    reset_miss_counts,
     upsert_batch,
 )
 
@@ -30,45 +26,60 @@ logging.basicConfig(
 )
 log = logging.getLogger("newyorker_scraper")
 
+EMBEDDING_DELAY = 0.5
 
-async def process_embeddings(products: list[dict], stats: dict):
+
+def process_embeddings(products: list[dict], existing: dict):
     for p in products:
-        if p.get("image_embedding"):
-            continue
+        key = (p["source"], p["product_url"])
+        ex = existing.get(key)
 
-        img_bytes = await download_image(p.get("image_url"))
-        if img_bytes:
-            vec = await embed_image(img_bytes)
+        needs_front = ex is None or ex.get("image_url") != p.get("image_url")
+        needs_back = False
+        if p.get("back_image_url"):
+            needs_back = ex is None or ex.get("back_image_url") != p.get("back_image_url")
+        needs_info = ex is None or not ex.get("info_embedding")
+
+        if needs_front:
+            time.sleep(EMBEDDING_DELAY)
+            vec = get_image_embedding(p.get("image_url"))
             if vec:
                 p["image_embedding"] = vec
-        else:
-            log.warning("No image for %s", p["product_url"])
+            else:
+                log.warning("No image embedding for %s", p["product_url"])
 
-        if p.get("back_image_url") and not p.get("back_image_embedding"):
-            back_bytes = await download_image(p["back_image_url"])
-            if back_bytes:
-                bvec = await embed_image(back_bytes)
-                if bvec:
-                    p["back_image_embedding"] = bvec
+        if needs_back and p.get("back_image_url"):
+            time.sleep(EMBEDDING_DELAY)
+            bvec = get_image_embedding(p["back_image_url"])
+            if bvec:
+                p["back_image_embedding"] = bvec
 
-        info_text = build_info_text(p)
-        if info_text and not p.get("info_embedding"):
-            tvec = await embed_text(info_text)
+        if needs_info:
+            time.sleep(EMBEDDING_DELAY)
+            info_text = build_info_text(p)
+            tvec = get_text_embedding(info_text)
             if tvec:
                 p["info_embedding"] = tvec
 
+        if ex and not needs_front:
+            p["image_embedding"] = ex.get("image_embedding")
+        if ex and not needs_back:
+            p["back_image_embedding"] = ex.get("back_image_embedding")
+        if ex and not needs_info:
+            p["info_embedding"] = ex.get("info_embedding")
 
-async def run():
+
+def run():
     os.makedirs(LOG_DIR, exist_ok=True)
     start = time.time()
     log.info("=== NewYorker Scraper Started ===")
 
-    products = await scrape_all_products()
+    products = scrape_all_products()
     if not products:
         log.error("No products scraped, aborting")
         return
 
-    existing = await fetch_existing_products()
+    existing = fetch_existing_products()
     seen_urls = set()
     for p in products:
         seen_urls.add(p["product_url"])
@@ -76,17 +87,16 @@ async def run():
     stats = {"new": 0, "updated": 0, "unchanged": 0,
              "front_embeds": 0, "back_embeds": 0, "info_embeds": 0, "errors": 0}
 
-    needs_embed = [p for p in products if p.get("image_embedding") is None
-                   or p.get("info_embedding") is None]
-    log.info("Products needing embeddings: %d / %d", len(needs_embed), len(products))
+    process_embeddings(products, existing)
 
-    embed_stats = await process_embeddings(products, stats)
-
-    upsert_stats = await upsert_batch(products, existing)
+    upsert_stats = upsert_batch(products, existing)
     stats.update(upsert_stats)
 
-    stale_deleted = await handle_stale_products(seen_urls)
-    await reset_miss_counts(seen_urls)
+    stale_deleted = handle_stale_products(seen_urls)
+
+    stats["front_embeds"] = sum(1 for p in products if p.get("image_embedding"))
+    stats["back_embeds"] = sum(1 for p in products if p.get("back_image_embedding"))
+    stats["info_embeds"] = sum(1 for p in products if p.get("info_embedding"))
 
     elapsed = time.time() - start
     log.info("=== RUN SUMMARY ===")
@@ -102,4 +112,4 @@ async def run():
 
 
 if __name__ == "__main__":
-    asyncio.run(run())
+    run()

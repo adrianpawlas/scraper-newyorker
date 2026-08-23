@@ -1,5 +1,7 @@
 import json
 import logging
+import os
+from datetime import datetime, timezone
 
 from supabase import create_client
 
@@ -7,20 +9,14 @@ from config import BATCH_SIZE, SOURCE, SUPABASE_KEY, SUPABASE_URL
 
 log = logging.getLogger(__name__)
 
-_upsert_url = f"{SUPABASE_URL}/rest/v1/products"
-_headers = {
-    "apikey": SUPABASE_KEY,
-    "Authorization": f"Bearer {SUPABASE_KEY}",
-    "Content-Type": "application/json",
-    "Prefer": "resolution=merge-duplicates",
-}
+STALE_THRESHOLD_RUNS = 2
 
 
 def _get_client():
     return create_client(SUPABASE_URL, SUPABASE_KEY)
 
 
-async def fetch_existing_products() -> dict[str, dict]:
+def fetch_existing_products() -> dict[str, dict]:
     client = _get_client()
     result = (
         client.table("products")
@@ -80,7 +76,7 @@ def _needs_info_embed(product: dict, existing: dict) -> bool:
     return False
 
 
-async def upsert_batch(products: list[dict], existing: dict[str, dict]) -> dict:
+def upsert_batch(products: list[dict], existing: dict[str, dict]) -> dict:
     stats = {
         "new": 0, "updated": 0, "unchanged": 0,
         "front_embeds": 0, "back_embeds": 0, "info_embeds": 0,
@@ -95,10 +91,8 @@ async def upsert_batch(products: list[dict], existing: dict[str, dict]) -> dict:
                 stats["unchanged"] += 1
                 continue
             stats["updated"] += 1
-            _prepare_row(p, ex, stats)
         else:
             stats["new"] += 1
-            _prepare_row(p, None, stats)
         to_upsert.append(p)
 
     for i in range(0, len(to_upsert), BATCH_SIZE):
@@ -118,39 +112,16 @@ async def upsert_batch(products: list[dict], existing: dict[str, dict]) -> dict:
     return stats
 
 
-def _prepare_row(product: dict, existing: dict | None, stats: dict):
-    if existing:
-        if _needs_image_embed(product, existing):
-            stats["front_embeds"] += 1
-        else:
-            product["image_embedding"] = existing.get("image_embedding")
-
-        if _needs_back_embed(product, existing):
-            stats["back_embeds"] += 1
-        else:
-            product["back_image_embedding"] = existing.get("back_image_embedding")
-
-        if _needs_info_embed(product, existing):
-            stats["info_embeds"] += 1
-        else:
-            product["info_embedding"] = existing.get("info_embedding")
-    else:
-        stats["front_embeds"] += 1
-        if product.get("back_image_url"):
-            stats["back_embeds"] += 1
-        stats["info_embeds"] += 1
-
-
 def _log_failed(ids: list[str]):
-    import os
     from config import LOG_DIR
     os.makedirs(LOG_DIR, exist_ok=True)
     with open(os.path.join(LOG_DIR, "failed_products.log"), "a") as f:
+        ts = datetime.now(timezone.utc).isoformat()
         for pid in ids:
-            f.write(f"{pid}\n")
+            f.write(f"{ts} - {pid}\n")
 
 
-async def handle_stale_products(seen_urls: set[str]) -> int:
+def handle_stale_products(seen_urls: set[str]) -> int:
     client = _get_client()
     result = (
         client.table("products")
@@ -167,7 +138,7 @@ async def handle_stale_products(seen_urls: set[str]) -> int:
             except (json.JSONDecodeError, TypeError):
                 pass
             miss = meta.get("scrape_miss_count", 0) + 1
-            if miss >= 2:
+            if miss >= STALE_THRESHOLD_RUNS:
                 client.table("products").delete().eq("id", row["id"]).execute()
                 deleted += 1
                 log.info("Deleted stale product: %s", row["product_url"])
@@ -178,25 +149,3 @@ async def handle_stale_products(seen_urls: set[str]) -> int:
                 ).execute()
     log.info("Stale cleanup: %d deleted", deleted)
     return deleted
-
-
-async def reset_miss_counts(seen_urls: set[str]):
-    client = _get_client()
-    result = (
-        client.table("products")
-        .select("id,product_url,metadata")
-        .eq("source", SOURCE)
-        .execute()
-    )
-    for row in result.data:
-        if row["product_url"] in seen_urls:
-            meta = {}
-            try:
-                meta = json.loads(row.get("metadata") or "{}")
-            except (json.JSONDecodeError, TypeError):
-                pass
-            if meta.get("scrape_miss_count", 0) > 0:
-                meta["scrape_miss_count"] = 0
-                client.table("products").update({"metadata": json.dumps(meta)}).eq(
-                    "id", row["id"]
-                ).execute()

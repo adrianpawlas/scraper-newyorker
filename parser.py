@@ -2,9 +2,10 @@ import hashlib
 import json
 import logging
 import re
+import time
 from typing import Any
 
-import httpx
+import requests
 
 from config import (
     API_BASE,
@@ -16,7 +17,7 @@ from config import (
 
 log = logging.getLogger(__name__)
 
-URL_RE = re.compile(r"back|rear|_B\.|BACK", re.IGNORECASE)
+_URL_RE = re.compile(r"back|rear|_B\.|BACK", re.IGNORECASE)
 
 
 def _md5(s: str) -> str:
@@ -36,7 +37,7 @@ def build_image_url(key: str) -> str:
 
 
 def classify_image(angle: str, img_type: str, key: str) -> str:
-    if angle == "BACK" or (img_type == "CUTOUT" and URL_RE.search(key)):
+    if angle == "BACK" or (img_type == "CUTOUT" and _URL_RE.search(key)):
         return "back"
     if angle == "FRONT" and img_type == "CUTOUT":
         return "front_cutout"
@@ -210,53 +211,47 @@ def parse_product(raw: dict, gender: str) -> dict:
     }
 
 
-async def fetch_product_page(
-    client: httpx.AsyncClient, gender: str, offset: int
-) -> tuple[int, list[dict]]:
+def fetch_product_page(gender: str, offset: int) -> tuple[int, list[dict]]:
     params = {
         "filters[country]": COUNTRY,
         "filters[gender]": gender,
         "limit": QUERY_LIMIT,
         "offset": offset,
     }
-    resp = await client.get(f"{API_BASE}/query", params=params)
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+        "Accept": "application/json",
+        "Referer": "https://www.newyorker.de/",
+    }
+    resp = requests.get(f"{API_BASE}/query", params=params, headers=headers, timeout=30)
     resp.raise_for_status()
     data = resp.json()
     return data.get("totalCount", 0), data.get("items", [])
 
 
-async def scrape_all_products() -> list[dict]:
+def scrape_all_products() -> list[dict]:
     all_products = []
-    async with httpx.AsyncClient(
-        timeout=30.0,
-        follow_redirects=True,
-        headers={
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
-            "Accept": "application/json",
-            "Referer": "https://www.newyorker.de/",
-        },
-    ) as client:
-        for gender in GENDERS:
-            offset = 0
-            total = None
-            log.info("Scraping gender=%s", gender)
-            while True:
+    for gender in GENDERS:
+        offset = 0
+        total = None
+        log.info("Scraping gender=%s", gender)
+        while True:
+            try:
+                t, items = fetch_product_page(gender, offset)
+            except Exception as e:
+                log.error("Failed to fetch offset=%d gender=%s: %s", offset, gender, e)
+                break
+            if total is None:
+                total = t
+                log.info("Total products for %s: %d", gender, total)
+            for item in items:
                 try:
-                    t, items = await fetch_product_page(client, gender, offset)
+                    parsed = parse_product(item, gender)
+                    all_products.append(parsed)
                 except Exception as e:
-                    log.error("Failed to fetch offset=%d gender=%s: %s", offset, gender, e)
-                    break
-                if total is None:
-                    total = t
-                    log.info("Total products for %s: %d", gender, total)
-                for item in items:
-                    try:
-                        parsed = parse_product(item, gender)
-                        all_products.append(parsed)
-                    except Exception as e:
-                        log.error("Failed to parse product %s: %s", item.get("id"), e)
-                offset += QUERY_LIMIT
-                if offset >= total or not items:
-                    break
+                    log.error("Failed to parse product %s: %s", item.get("id"), e)
+            offset += QUERY_LIMIT
+            if offset >= total or not items:
+                break
     log.info("Total scraped products: %d", len(all_products))
     return all_products

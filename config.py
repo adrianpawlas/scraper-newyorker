@@ -5,7 +5,6 @@ load_dotenv()
 
 SUPABASE_URL = os.environ["SUPABASE_URL"]
 SUPABASE_KEY = os.environ["SUPABASE_KEY"]
-HF_API_TOKEN = os.environ.get("HF_API_TOKEN", "")
 
 BRAND = "NewYorker"
 SOURCE = "scraper-newyorker"
@@ -22,9 +21,5 @@ CATEGORY_URLS = [
 GENDERS = ["FEMALE", "MALE"]
 QUERY_LIMIT = 30
 BATCH_SIZE = 50
-SIGLIP_MODEL = "google/siglip-base-patch16-384"
-GEMINI_MODEL = "models/text-embedding-004"
-HF_SIGLIP_URL = "https://api-inference.huggingface.co/models/google/siglip-base-patch16-384"
-HF_GEMINI_URL = "https://api-inference.huggingface.co/models/google/text-embedding-004"
 
 LOG_DIR = "logs"

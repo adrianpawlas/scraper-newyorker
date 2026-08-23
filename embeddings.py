@@ -1,108 +1,155 @@
-import base64
 import io
-import json
 import logging
 import math
-import time
 
-import httpx
+import requests
+import torch
 from PIL import Image
 
-from config import HF_API_TOKEN, HF_SIGLIP_URL, HF_GEMINI_URL
+try:
+    from transformers import SiglipImageProcessorPil as SiglipImageProcessor
+except ImportError:
+    from transformers import SiglipImageProcessor
+from transformers import SiglipModel, SiglipTokenizer
 
 log = logging.getLogger(__name__)
 
+MODEL_NAME = "google/siglip-base-patch16-384"
 EMBEDDING_DIM = 768
-IMAGE_DELAY = 0.5
-TEXT_DELAY = 0.5
+
+_model = None
+_image_processor = None
+_tokenizer = None
+_device = None
+
+
+def _get_device():
+    global _device
+    if _device is None:
+        _device = (
+            "cuda" if torch.cuda.is_available()
+            else "mps" if torch.backends.mps.is_available()
+            else "cpu"
+        )
+    return _device
+
+
+def _load_model():
+    global _model, _image_processor, _tokenizer
+    if _model is None:
+        log.info("Loading SigLIP model %s...", MODEL_NAME)
+        _image_processor = SiglipImageProcessor.from_pretrained(MODEL_NAME)
+        _tokenizer = SiglipTokenizer.from_pretrained(MODEL_NAME)
+        _model = SiglipModel.from_pretrained(MODEL_NAME)
+        _model.to(_get_device())
+        _model.eval()
+    return _model, _image_processor, _tokenizer
 
 
 def _l2_normalize(vec: list[float]) -> list[float]:
     norm = math.sqrt(sum(v * v for v in vec))
-    if norm == 0:
+    if norm < 1e-10:
         return vec
     return [v / norm for v in vec]
 
 
-def _prepare_image(image_bytes: bytes) -> bytes:
+def _prepare_image(image_bytes: bytes) -> Image.Image:
     img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
     w, h = img.size
     max_side = max(w, h)
     if max_side > 1280:
         scale = 1280 / max_side
         img = img.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
-    buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=85)
-    return buf.getvalue()
+    return img
 
 
-async def _hf_request(payload: dict, url: str, delay: float) -> list[float]:
-    if not HF_API_TOKEN:
-        log.warning("No HF_API_TOKEN set — skipping embedding")
-        return []
-    headers = {"Authorization": f"Bearer {HF_API_TOKEN}"}
-    for attempt in range(3):
-        try:
-            async with httpx.AsyncClient(timeout=120) as client:
-                resp = await client.post(url, json=payload, headers=headers)
-                if resp.status_code == 503:
-                    model_info = resp.json()
-                    wait = model_info.get("estimated_time", 30)
-                    log.info("Model loading, waiting %.0fs", wait)
-                    time.sleep(wait)
-                    continue
-                resp.raise_for_status()
-                data = resp.json()
-                time.sleep(delay)
-                if isinstance(data, list) and len(data) > 0:
-                    vec = data
-                    if isinstance(vec[0], list):
-                        vec = vec[0]
-                    if len(vec) == EMBEDDING_DIM:
-                        return _l2_normalize(vec)
-                    log.warning("Unexpected embedding dim: %d", len(vec))
-                    return []
-                return []
-        except Exception as e:
-            log.error("HF request attempt %d failed: %s", attempt + 1, e)
-            time.sleep(2 ** attempt)
-    return []
-
-
-async def embed_image(image_bytes: bytes) -> list[float]:
-    processed = _prepare_image(image_bytes)
-    b64 = base64.b64encode(processed).decode()
-    payload = {
-        "inputs": f"data:image/jpeg;base64,{b64}",
-        "options": {"wait_for_model": True},
-    }
-    return await _hf_request(payload, HF_SIGLIP_URL, IMAGE_DELAY)
-
-
-async def embed_text(text: str) -> list[float]:
-    if not text.strip():
-        return []
-    payload = {
-        "inputs": text[:8000],
-        "options": {"wait_for_model": True},
-    }
-    return await _hf_request(payload, HF_GEMINI_URL, TEXT_DELAY)
-
-
-async def download_image(url: str) -> bytes | None:
+def download_image(url: str) -> Image.Image | None:
     if not url:
         return None
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+        "Referer": "https://www.newyorker.de/",
+    }
     try:
-        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
-            resp = await client.get(url)
-            resp.raise_for_status()
-            return resp.content
+        resp = requests.get(url, timeout=15, headers=headers)
+        resp.raise_for_status()
+        return _prepare_image(resp.content)
     except Exception as e:
-        log.error("Failed to download image %s: %s", url, e)
+        log.warning("Failed to download image %s: %s", url, e)
+        return None
+
+
+def get_image_embedding(image_url: str) -> list[float] | None:
+    image = download_image(image_url)
+    if image is None:
+        return None
+
+    model, image_processor, _ = _load_model()
+    device = _get_device()
+
+    try:
+        inputs = image_processor(images=image, return_tensors="pt")
+        inputs = {k: v.to(device) for k, v in inputs.items()}
+
+        with torch.no_grad():
+            outputs = model.get_image_features(**inputs)
+
+        if hasattr(outputs, "pooler_output") and outputs.pooler_output is not None:
+            emb_tensor = outputs.pooler_output
+        elif hasattr(outputs, "last_hidden_state") and outputs.last_hidden_state is not None:
+            emb_tensor = outputs.last_hidden_state[:, 0, :]
+        else:
+            emb_tensor = outputs
+
+        embedding = emb_tensor.cpu().float().numpy().flatten().tolist()
+        if len(embedding) != EMBEDDING_DIM:
+            log.warning("Unexpected image embedding dim %d", len(embedding))
+            return None
+        return _l2_normalize(embedding)
+    except Exception as e:
+        log.warning("Failed to embed image: %s", e)
+        return None
+
+
+def get_text_embedding(text: str) -> list[float] | None:
+    if not text or not text.strip():
+        return None
+
+    model, _, tokenizer = _load_model()
+    device = _get_device()
+
+    try:
+        inputs = tokenizer(
+            text=[text],
+            return_tensors="pt",
+            padding="max_length",
+            truncation=True,
+            max_length=64,
+        )
+        inputs = {k: v.to(device) for k, v in inputs.items()}
+
+        with torch.no_grad():
+            outputs = model.get_text_features(**inputs)
+
+        if hasattr(outputs, "pooler_output") and outputs.pooler_output is not None:
+            emb_tensor = outputs.pooler_output
+        elif hasattr(outputs, "last_hidden_state") and outputs.last_hidden_state is not None:
+            emb_tensor = outputs.last_hidden_state[:, 0, :]
+        else:
+            emb_tensor = outputs
+
+        embedding = emb_tensor.cpu().float().numpy().flatten().tolist()
+        if len(embedding) != EMBEDDING_DIM:
+            log.warning("Unexpected text embedding dim %d", len(embedding))
+            return None
+        return _l2_normalize(embedding)
+    except Exception as e:
+        log.warning("Failed to embed text: %s", e)
         return None
 
 
 def build_info_text(product: dict) -> str:
+    import json
     parts = []
     parts.append(f"Brand: {product.get('brand', 'NewYorker')}")
     if product.get("title"):
